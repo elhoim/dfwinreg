@@ -525,12 +525,7 @@ class WinRegistrySearcher:
         ):
             # TODO: add support for CompareTraits.
             if find_spec.CompareValueName(matching_key):
-                # Note that virtual keys are not kept since these are not necessarily
-                # backed by a Windows Registry file.
-                if not isinstance(matching_key, virtual.VirtualWinRegistryKey):
-                    self._found_mapped_version = mapped_version
-                    self._found_registry_key = matching_key
-
+                self._SetFoundKey(matching_key, mapped_version)
                 try:
                     yield matching_key.path
                 finally:
@@ -604,13 +599,17 @@ class WinRegistrySearcher:
             if registry_key is None:
                 return
 
-    def _FindValuesInKey(self, registry_key, find_specs, segment_index):
+    def _FindValuesInKey(
+        self, registry_key, find_specs, segment_index, mapped_version=None
+    ):
         """Searches for matching values within the Windows Registry key.
 
         Args:
           registry_key (WinRegistryKey): Windows Registry key.
           find_specs (list[FindSpec]): find specifications.
           segment_index (int): index of the key path segment to compare.
+          mapped_version (Optional[int]): version of the mappings of the Windows
+              Registry at the start of the search.
 
         Yields:
           tuple[str, str]: key path and value name of a matching Windows Registry
@@ -621,10 +620,14 @@ class WinRegistrySearcher:
             registry_key, find_specs, segment_index
         ):
             key_path = None
-            for value_name in find_spec.GetMatchingValueNames(matching_key):
-                if key_path is None:
-                    key_path = matching_key.path
-                yield key_path, value_name
+            self._SetFoundKey(matching_key, mapped_version)
+            try:
+                for value_name in find_spec.GetMatchingValueNames(matching_key):
+                    if key_path is None:
+                        key_path = matching_key.path
+                    yield key_path, value_name
+            finally:
+                self._found_registry_key = None
 
     def _GetMappedVersion(self):
         """Retrieves the version of the mappings of the Windows Registry.
@@ -635,6 +638,21 @@ class WinRegistrySearcher:
         """
         # pylint: disable=protected-access
         return getattr(self._win_registry, "_mapped_version", None)
+
+    def _SetFoundKey(self, registry_key, mapped_version):
+        """Sets the found key, which GetKeyByPath does not look up again.
+
+        Note that virtual keys are not kept since these are not necessarily backed by
+        a Windows Registry file.
+
+        Args:
+          registry_key (WinRegistryKey): Windows Registry key.
+          mapped_version (int): version of the mappings of the Windows Registry at
+              the start of the search or None if not available.
+        """
+        if not isinstance(registry_key, virtual.VirtualWinRegistryKey):
+            self._found_mapped_version = mapped_version
+            self._found_registry_key = registry_key
 
     def Find(self, find_specs=None):
         """Searches for matching keys within the Windows Registry.
@@ -676,15 +694,21 @@ class WinRegistrySearcher:
             find_specs = [FindSpec()]
 
         root_registry_key = self._win_registry.GetRootKey()
+
+        # Note that the version is determined once, for the same reason as in Find.
+        mapped_version = self._GetMappedVersion()
         for sub_registry_key in root_registry_key.GetSubkeys():
-            yield from self._FindValuesInKey(sub_registry_key, find_specs, 0)
+            yield from self._FindValuesInKey(
+                sub_registry_key, find_specs, 0, mapped_version=mapped_version
+            )
 
     def GetKeyByPath(self, key_path):
         """Retrieves a Windows Registry key for a path specification.
 
-        Note that a key path that was just yielded by Find is not looked up again,
-        since a lookup by path scans the subkeys of every parent key, unless the
-        mappings of the Windows Registry have changed since the start of the search.
+        Note that a key path that was just yielded by Find or FindValues is not
+        looked up again, since a lookup by path scans the subkeys of every parent
+        key, unless the mappings of the Windows Registry have changed since the start
+        of the search.
 
         Args:
           key_path (str): key path.

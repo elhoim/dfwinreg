@@ -1353,6 +1353,107 @@ class WinRegistrySearcherTest(test_lib.BaseTestCase):
             self.assertIsNone(searcher._found_registry_key)
             self.assertIsNone(searcher.GetKeyByPath(key_path))
 
+    def testGetKeyByPathOfFoundValue(self):
+        """Tests the GetKeyByPath function on a key yielded by FindValues."""
+        test_path = self._GetTestFilePath(["SYSTEM"])
+        self._SkipIfPathNotExists(test_path)
+
+        win_registry = _CountingWinRegistry(
+            registry_file_reader=test_registry.TestREGFWinRegistryFileReader()
+        )
+        win_registry.OpenAndMapFile(test_path)
+
+        searcher = registry_searcher.WinRegistrySearcher(win_registry)
+        select_key_path = "HKEY_LOCAL_MACHINE\\System\\Select"
+        find_spec = registry_searcher.FindSpec(key_path=select_key_path)
+
+        value_names = []
+        for key_path, value_name in searcher.FindValues(find_specs=[find_spec]):
+            self.assertEqual(key_path, select_key_path)
+
+            # Test that the found key is not looked up again for any of its values.
+            win_registry.key_paths = []
+            registry_key = searcher.GetKeyByPath(key_path)
+            self.assertEqual(win_registry.key_paths, [])
+
+            # Test that the found key is the same as the key that is looked up.
+            expected_registry_key = win_registry.GetKeyByPath(key_path)
+            self.assertEqual(registry_key.path, expected_registry_key.path)
+            self.assertEqual(registry_key.offset, expected_registry_key.offset)
+            self.assertIsNotNone(registry_key.GetValueByName(value_name))
+            value_names.append(value_name)
+
+            # Test that a different key path is looked up.
+            win_registry.key_paths = []
+            registry_key = searcher.GetKeyByPath("HKEY_LOCAL_MACHINE\\System")
+            self.assertEqual(registry_key.path, "HKEY_LOCAL_MACHINE\\System")
+            self.assertEqual(win_registry.key_paths, ["HKEY_LOCAL_MACHINE\\System"])
+
+        self.assertEqual(
+            sorted(value_names), ["Current", "Default", "Failed", "LastKnownGood"]
+        )
+
+        # Test that no key is kept after the search has finished.
+        self.assertIsNone(searcher._found_registry_key)
+
+        # Test that no key is kept after the search has been stopped early.
+        generator = searcher.FindValues(find_specs=[find_spec])
+        next(generator)
+        self.assertIsNotNone(searcher._found_registry_key)
+
+        generator.close()
+        self.assertIsNone(searcher._found_registry_key)
+
+        # Test that the key is looked up after another file was mapped.
+        generator = searcher.FindValues(find_specs=[find_spec])
+        key_path, _ = next(generator)
+        win_registry.OpenAndMapFile(test_path)
+
+        win_registry.key_paths = []
+        registry_key = searcher.GetKeyByPath(key_path)
+        self.assertEqual(win_registry.key_paths, [key_path])
+        self.assertEqual(registry_key.number_of_values, 4)
+
+        generator.close()
+
+        # Test that the key is looked up after the Windows Registry was closed.
+        generator = searcher.FindValues(find_specs=[find_spec])
+        key_path, _ = next(generator)
+        win_registry.Close()
+
+        self.assertIsNone(searcher.GetKeyByPath(key_path))
+
+        generator.close()
+
+    def testGetKeyByPathOfFoundValueOfVirtualKey(self):
+        """Tests the GetKeyByPath function on a virtual key yielded by FindValues."""
+        registry_key = fake.FakeWinRegistryKey(
+            ".txt", values=[fake.FakeWinRegistryValue("Value1")]
+        )
+        registry_file = fake.FakeWinRegistryFile()
+        registry_file.AddKeyByPath("\\Classes", registry_key)
+
+        win_registry = _CountingWinRegistry()
+        win_registry.MapFile("HKEY_LOCAL_MACHINE\\Software", registry_file)
+
+        searcher = registry_searcher.WinRegistrySearcher(win_registry)
+        find_spec = registry_searcher.FindSpec(key_path="HKEY_CLASSES_ROOT\\.txt")
+
+        generator = searcher.FindValues(find_specs=[find_spec])
+        key_path, value_name = next(generator)
+        self.assertEqual(key_path, "HKEY_CLASSES_ROOT\\.txt")
+        self.assertEqual(value_name, "Value1")
+
+        # Test that a virtual key is not kept.
+        self.assertIsNone(searcher._found_registry_key)
+
+        win_registry.key_paths = []
+        registry_key = searcher.GetKeyByPath(key_path)
+        self.assertEqual(win_registry.key_paths, [key_path])
+        self.assertIsNotNone(registry_key.GetValueByName(value_name))
+
+        generator.close()
+
     def testGetKeyByPathOfFoundKeyWithChangedMappings(self):
         """Tests the GetKeyByPath function after the mappings have changed."""
         test_path = self._GetTestFilePath(["SYSTEM"])
