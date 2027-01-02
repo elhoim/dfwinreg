@@ -200,6 +200,7 @@ class FakeNamedPyREGFKey:
         super().__init__()
         self.by_index_calls = 0
         self.by_name_calls = 0
+        self.by_path_calls = 0
         self.name = name
         self.offset = offset
         self.sub_keys = [
@@ -248,7 +249,13 @@ class FakeNamedPyREGFKey:
         Returns:
           FakeNamedPyREGFKey: sub key or None if not found.
         """
-        return self.get_sub_key_by_name(path)
+        self.by_path_calls += 1
+        sub_key = self
+        for name in path.split("\\"):
+            sub_key = sub_key.get_sub_key_by_name(name)
+            if sub_key is None:
+                return None
+        return sub_key
 
 
 class FakePyREGFSelectValue:
@@ -1015,8 +1022,9 @@ class REGFWinRegistryKeyTest(test_lib.BaseTestCase):
                 self.assertEqual(sub_registry_key.name, expected.name)
                 self.assertEqual(sub_registry_key.path, f"\\Parent\\{expected.name:s}")
 
-        # Only the lookup that built the index used the linear scan.
-        self.assertLessEqual(pyregf_key.by_name_calls, calls + 1)
+        # The lookup that builds the index and those after it do not use the linear
+        # scan.
+        self.assertEqual(pyregf_key.by_name_calls, calls)
         self.assertEqual(
             len(key_helper._subkey_name_index_cache._subkey_name_indexes), 1
         )
@@ -1025,13 +1033,23 @@ class REGFWinRegistryKeyTest(test_lib.BaseTestCase):
         self.assertEqual(registry_key.GetSubkeyByName("DUP").name, "Dup")
         self.assertEqual(registry_key.GetSubkeyByName("dup").name, "Dup")
 
-        # Single segment paths use the index, multi segment paths do not.
+        # Single segment paths use the index.
         calls = pyregf_key.by_name_calls
         sub_registry_key = registry_key.GetSubkeyByPath("kEy5")
         self.assertEqual(sub_registry_key.name, "Key5")
         self.assertEqual(sub_registry_key.path, "\\Parent\\kEy5")
         self.assertIsNone(registry_key.GetSubkeyByPath("Bogus"))
         self.assertEqual(pyregf_key.by_name_calls, calls)
+        self.assertEqual(pyregf_key.by_path_calls, 0)
+
+        # Multi segment paths do not use the index.
+        pyregf_key.sub_keys[5].sub_keys.append(FakeNamedPyREGFKey(500, "Child"))
+        sub_registry_key = registry_key.GetSubkeyByPath("Key5\\child")
+        self.assertEqual(sub_registry_key.name, "Child")
+        self.assertIsNone(registry_key.GetSubkeyByPath("Key5\\Bogus"))
+        self.assertEqual(pyregf_key.by_path_calls, 2)
+
+        calls = pyregf_key.by_name_calls
 
         # Non-ASCII names fall back to pyregf.
         registry_key.GetSubkeyByName("K\u00e9y")
@@ -1041,6 +1059,47 @@ class REGFWinRegistryKeyTest(test_lib.BaseTestCase):
         self.assertEqual(
             len(key_helper._subkey_name_index_cache._subkey_name_indexes), 0
         )
+
+    def testGetSubkeyByNameIndexEmbeddedNULCharacter(self):
+        """Tests the subkey name index with names with an embedded NUL character."""
+        test_path = self._GetTestFilePath(["SYSTEM"])
+        self._SkipIfPathNotExists(test_path)
+
+        registry_file = regf.REGFWinRegistryFile()
+
+        with open(test_path, "rb") as file_object:
+            registry_file.Open(file_object)
+
+            try:
+                registry_key = registry_file.GetKeyByPath("\\ControlSet001\\Services")
+                name_index_cache = registry_file._key_helper._subkey_name_index_cache
+
+                # The error of pyregf is raised before and after the index is built.
+                for number_of_indexes in (0, 1):
+                    self.assertEqual(
+                        len(name_index_cache._subkey_name_indexes), number_of_indexes
+                    )
+                    for function in (
+                        registry_key.GetSubkeyByName,
+                        registry_key.GetSubkeyByPath,
+                    ):
+                        with self.assertRaisesRegex(ValueError, "embedded null"):
+                            function("ACPI\x00")
+
+                    for _ in range(3):
+                        sub_registry_key = registry_key.GetSubkeyByName("ACPI")
+                        self.assertEqual(sub_registry_key.name, "ACPI")
+
+            finally:
+                registry_file.Close()
+
+        # Keys with a sub key name with an embedded NUL character are not indexed.
+        names = [f"Key{index:d}" for index in range(10)] + ["Key\x00"]
+        pyregf_key = FakeNamedPyREGFKey(100, "Parent", names)
+        registry_key = regf.REGFWinRegistryKey(pyregf_key)
+        for _ in range(5):
+            self.assertIsNotNone(registry_key.GetSubkeyByName("key1"))
+        self.assertEqual(pyregf_key.by_name_calls, 5)
 
     def testGetSubkeyByNameIndexFallbacks(self):
         """Tests the subkey name index fallbacks and memory bounds."""
@@ -1070,7 +1129,7 @@ class REGFWinRegistryKeyTest(test_lib.BaseTestCase):
         registry_key = regf.REGFWinRegistryKey(
             pyregf_key, key_helper=interface.WinRegistryKeyHelper()
         )
-        registry_key._key_helper.CreateKey = lambda *args: args[-1]
+        registry_key._key_helper.CreateKey = lambda *args, **kwargs: args[-1]
         for _ in range(5):
             self.assertIsNotNone(registry_key.GetSubkeyByName("key1"))
         self.assertEqual(pyregf_key.by_name_calls, 5)
@@ -1359,6 +1418,84 @@ class REGFWinRegistryKeyTest(test_lib.BaseTestCase):
 
         self.assertIsNone(registry_key.GetSubkeyByName("Old5"))
 
+    def testGetSubkeyByNameIndexReplacedVirtualKeyInUse(self):
+        """Tests the subkey name index with a replaced key that is still in use."""
+
+        def CreatePyREGFKey(prefix, number_of_sub_keys):
+            """Creates a fake pyregf key with a wide sub key at a fixed offset.
+
+            Args:
+              prefix (str): prefix of the names of the sub keys.
+              number_of_sub_keys (int): number of sub keys.
+
+            Returns:
+              FakeNamedPyREGFKey: fake pyregf key.
+            """
+            names = [f"{prefix:s}{index:d}" for index in range(number_of_sub_keys)]
+            pyregf_key = FakeNamedPyREGFKey(1000, "Key", names)
+            pyregf_key.sub_keys.append(FakeNamedPyREGFKey(2000, "Wide", names))
+            return pyregf_key
+
+        def GetRegistryKeys(parent_key):
+            """Retrieves the virtual key and its wide sub key in different ways.
+
+            Args:
+              parent_key (REGFWinRegistryKey): parent of the virtual key.
+
+            Returns:
+              list[REGFWinRegistryKey]: Windows Registry keys.
+            """
+            virtual_key = parent_key.GetSubkeyByName("Virtual")
+            return [
+                virtual_key,
+                virtual_key.GetSubkeyByName("Wide"),
+                virtual_key.GetSubkeyByPath("Wide"),
+                virtual_key.GetSubkeyByIndex(virtual_key.number_of_subkeys - 1),
+                list(virtual_key.GetSubkeys())[-1],
+                parent_key.GetSubkeyByIndex(0),
+                list(parent_key.GetSubkeys())[0],
+            ]
+
+        # Test with the index built by the keys that are replaced and by the new keys.
+        for is_reversed in (False, True):
+            key_helper = regf.REGFWinRegistryKeyHelper()
+            root_pyregf_key = FakeNamedPyREGFKey(100, "Root")
+
+            key_helper.AddVirtualKey("\\Virtual", CreatePyREGFKey("Old", 20))
+            old_root_key = key_helper.CreateKey("", "", root_pyregf_key)
+            old_registry_keys = GetRegistryKeys(old_root_key)
+
+            key_helper.AddVirtualKey(
+                "\\Virtual", CreatePyREGFKey("New", 10), replace=True
+            )
+            new_root_key = key_helper.CreateKey("", "", root_pyregf_key)
+
+            # Keys that are retrieved via a key from before the replacement.
+            old_registry_keys.extend(GetRegistryKeys(old_root_key))
+
+            tests = [("Old", "New", registry_key) for registry_key in old_registry_keys]
+            tests.extend(
+                ("New", "Old", registry_key)
+                for registry_key in GetRegistryKeys(new_root_key)
+            )
+            if is_reversed:
+                tests.reverse()
+
+            for test_index, (prefix, other_prefix, registry_key) in enumerate(tests):
+                with self.subTest(is_reversed=is_reversed, test_index=test_index):
+                    last_index = 19 if prefix == "Old" else 9
+                    for name_index in (0, 5, last_index):
+                        name = f"{prefix:s}{name_index:d}"
+                        sub_registry_key = registry_key.GetSubkeyByName(name)
+                        self.assertEqual(sub_registry_key.name, name)
+                    self.assertIsNone(
+                        registry_key.GetSubkeyByName(f"{other_prefix:s}5")
+                    )
+
+            # The keys from after the replacement use the index.
+            name_index_cache = key_helper._subkey_name_index_cache
+            self.assertEqual(len(name_index_cache._subkey_name_indexes), 2)
+
     def testGetSubkeyByNameIndexFile(self):
         """Tests the subkey name index against pyregf on a wide key."""
         test_path = self._GetTestFilePath(["SYSTEM"])
@@ -1396,8 +1533,25 @@ class REGFWinRegistryKeyTest(test_lib.BaseTestCase):
             finally:
                 registry_file.Close()
 
-            name_index_cache = registry_file._key_helper._subkey_name_index_cache
+            # Test that Close clears the index of keys that are still referenced.
             self.assertEqual(len(name_index_cache._subkey_name_indexes), 0)
+
+            # Test that Open clears the index of keys that are still referenced.
+            names = [f"Key{index:d}" for index in range(10)]
+            registry_file.AddVirtualKey(
+                "\\Virtual", FakeNamedPyREGFKey(1000, "Key", names)
+            )
+            name_index_cache = registry_file._key_helper._subkey_name_index_cache
+            registry_key = registry_file._key_helper.GetKeyByPath("", "Virtual")
+            for _ in range(3):
+                self.assertIsNotNone(registry_key.GetSubkeyByName("key1"))
+            self.assertEqual(len(name_index_cache._subkey_name_indexes), 1)
+
+            registry_file.Open(file_object)
+            try:
+                self.assertEqual(len(name_index_cache._subkey_name_indexes), 0)
+            finally:
+                registry_file.Close()
 
     def testGetSubkeyByPath(self):
         """Tests the GetSubkeyByPath function."""
